@@ -24,6 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: thumbv7m-none-eabi
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -33,6 +34,9 @@ jobs:
 
       - name: Doc tests
         run: cargo test --doc
+
+      - name: Bare-metal build
+        run: cargo build --lib --target thumbv7m-none-eabi
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
