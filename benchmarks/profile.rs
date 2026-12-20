@@ -1,5 +1,6 @@
-//! Sampling profiler workload for chain-if. Run with `--help` for inputs.
+//! Criterion benchmark for chain-if. Run with `--help` for inputs.
 use chain_if::ChainIfExt;
+use criterion::{BenchmarkId, Criterion};
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::process::ExitCode;
@@ -14,9 +15,10 @@ Usage: profile [OPTIONS]
   --condition true|false            Tail condition (default: true)
   --base-len N                      Base range length (default: 8)
   --tail-len N                      Length of each candidate tail (default: 8)
-  --repeats N                       Positive workload repetitions (default: 100000000)
   --take N                          Limit in the selected direction (default: unlimited)
   --needle N                        Value to find (required with any)
+  --save-baseline NAME              Save measurements under NAME
+  --baseline NAME                   Compare with NAME without overwriting it
   --help                            Show this help
 
 The base starts at zero. The true tail starts at the end of the base,
@@ -39,8 +41,9 @@ struct Options {
     condition: bool,
     base_len: u64,
     tail_len: u64,
-    repeats: u64,
     take: Option<usize>,
+    save_baseline: Option<String>,
+    baseline: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,8 +63,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         condition: true,
         base_len: 8,
         tail_len: 8,
-        repeats: 100_000_000,
         take: None,
+        save_baseline: None,
+        baseline: None,
     };
     let mut needle = None;
     let mut seen = HashSet::new();
@@ -89,15 +93,16 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             ("--condition", "false") => options.condition = false,
             ("--base-len", _) => options.base_len = value.parse().map_err(|_| invalid())?,
             ("--tail-len", _) => options.tail_len = value.parse().map_err(|_| invalid())?,
-            ("--repeats", _) => options.repeats = value.parse().map_err(|_| invalid())?,
             ("--take", _) => options.take = Some(value.parse().map_err(|_| invalid())?),
             ("--needle", _) => needle = Some(value.parse().map_err(|_| invalid())?),
+            ("--save-baseline", _) => options.save_baseline = Some(baseline_name(value)?),
+            ("--baseline", _) => options.baseline = Some(baseline_name(value)?),
             _ => return Err(invalid()),
         }
     }
 
-    if options.repeats == 0 {
-        return Err("--repeats must be positive".into());
+    if options.save_baseline.is_some() && options.baseline.is_some() {
+        return Err("--save-baseline and --baseline are mutually exclusive".into());
     }
     match (options.operation, needle) {
         (Operation::Any(_), Some(value)) => options.operation = Operation::Any(value),
@@ -108,7 +113,19 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-fn profile(options: &Options) -> Result<u64, String> {
+fn baseline_name(value: &str) -> Result<String, String> {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(value.into())
+    } else {
+        Err("baseline names must use letters, digits, hyphens, or underscores".into())
+    }
+}
+
+fn profile(options: Options) -> Result<(), String> {
     let true_end = options
         .base_len
         .checked_add(options.tail_len)
@@ -127,21 +144,29 @@ fn profile(options: &Options) -> Result<u64, String> {
         false_end,
     };
 
-    let checksum = match (options.either, options.lazy) {
-        (false, false) => measure(options, input, |i| {
+    let mut criterion = Criterion::default().without_plots();
+    if let Some(name) = &options.save_baseline {
+        criterion = criterion.save_baseline(name.clone());
+    }
+    if let Some(name) = &options.baseline {
+        criterion = criterion.retain_baseline(name.clone(), true);
+    }
+
+    match (options.either, options.lazy) {
+        (false, false) => measure(&mut criterion, &options, input, |i| {
             (0..i.base_end).chain_if(i.condition, i.base_end..i.true_end)
         }),
-        (false, true) => measure(options, input, |i| {
+        (false, true) => measure(&mut criterion, &options, input, |i| {
             (0..i.base_end).chain_if_lazy(i.condition, move || i.base_end..i.true_end)
         }),
-        (true, false) => measure(options, input, |i| {
+        (true, false) => measure(&mut criterion, &options, input, |i| {
             (0..i.base_end).chain_if_else(
                 i.condition,
                 i.base_end..i.true_end,
                 i.true_end..i.false_end,
             )
         }),
-        (true, true) => measure(options, input, |i| {
+        (true, true) => measure(&mut criterion, &options, input, |i| {
             (0..i.base_end).chain_if_else_lazy(
                 i.condition,
                 move || i.base_end..i.true_end,
@@ -149,67 +174,91 @@ fn profile(options: &Options) -> Result<u64, String> {
             )
         }),
     };
-    Ok(checksum)
+    criterion.final_summary();
+    Ok(())
 }
 
-fn measure<I>(options: &Options, input: Input, make: impl Fn(Input) -> I) -> u64
-where
-    I: DoubleEndedIterator<Item = u64>,
-{
-    if options.reverse {
-        measure_with_limit(options, input, |i| make(i).rev())
-    } else {
-        measure_with_limit(options, input, make)
-    }
-}
-
-fn measure_with_limit<I>(options: &Options, input: Input, make: impl Fn(Input) -> I) -> u64
-where
-    I: Iterator<Item = u64>,
-{
-    match options.take {
-        Some(limit) => measure_operation(options, input, |i| make(i).take(black_box(limit))),
-        None => measure_operation(options, input, make),
-    }
-}
-
-fn measure_operation<I>(options: &Options, input: Input, make: impl Fn(Input) -> I) -> u64
-where
-    I: Iterator<Item = u64>,
-{
-    match options.operation {
-        Operation::Sum => run(options.repeats, input, make, Iterator::sum),
-        Operation::Fold => run(options.repeats, input, make, |iter| {
-            iter.fold(0, u64::wrapping_add)
-        }),
-        Operation::Any(needle) => run(options.repeats, input, make, |mut iter| {
-            let needle = black_box(needle);
-            u64::from(iter.any(|item| item == needle))
-        }),
-        Operation::For => run(options.repeats, input, make, |iter| {
-            let mut sum = 0u64;
-            for item in iter {
-                sum = sum.wrapping_add(item);
-            }
-            sum
-        }),
-    }
-}
-
-// Keep the measured loop visible while allowing its pipeline to inline.
-#[inline(never)]
-fn run<I>(
-    repeats: u64,
+fn measure<I: DoubleEndedIterator<Item = u64>>(
+    criterion: &mut Criterion,
+    options: &Options,
     input: Input,
     make: impl Fn(Input) -> I,
-    consume: impl Fn(I) -> u64,
-) -> u64 {
-    let mut checksum = 0u64;
-    for _ in 0..repeats {
-        let value = consume(make(black_box(input)));
-        checksum = checksum.wrapping_add(black_box(value));
+) {
+    if options.reverse {
+        measure_with_limit(criterion, options, input, |i| make(i).rev());
+    } else {
+        measure_with_limit(criterion, options, input, make);
     }
-    checksum
+}
+
+fn measure_with_limit<I: Iterator<Item = u64>>(
+    criterion: &mut Criterion,
+    options: &Options,
+    input: Input,
+    make: impl Fn(Input) -> I,
+) {
+    match options.take {
+        Some(limit) => {
+            measure_operation(criterion, options, input, |i| {
+                make(i).take(black_box(limit))
+            });
+        }
+        None => measure_operation(criterion, options, input, make),
+    }
+}
+
+fn measure_operation<I: Iterator<Item = u64>>(
+    criterion: &mut Criterion,
+    options: &Options,
+    input: Input,
+    make: impl Fn(Input) -> I,
+) {
+    let tail = if options.either { "either" } else { "optional" };
+    let init = if options.lazy { "lazy" } else { "eager" };
+    let direction = if options.reverse {
+        "reverse"
+    } else {
+        "forward"
+    };
+    let take = options.take.map_or("all".to_owned(), |n| n.to_string());
+    let parameters = format!(
+        "condition={}-base={}-tail={}",
+        options.condition, options.base_len, options.tail_len
+    );
+    let mut group = criterion.benchmark_group(format!("{tail}-{init}-{direction}"));
+    match options.operation {
+        Operation::Sum => {
+            let id = BenchmarkId::new(format!("sum-take={take}"), parameters);
+            group.bench_function(id, |b| b.iter(|| make(black_box(input)).sum::<u64>()));
+        }
+        Operation::Fold => {
+            let id = BenchmarkId::new(format!("fold-take={take}"), parameters);
+            group.bench_function(id, |b| {
+                b.iter(|| make(black_box(input)).fold(0, u64::wrapping_add));
+            });
+        }
+        Operation::Any(needle) => {
+            let id = BenchmarkId::new(format!("any-take={take}-needle={needle}"), parameters);
+            group.bench_function(id, |b| {
+                b.iter(|| {
+                    let needle = black_box(needle);
+                    make(black_box(input)).any(|item| item == needle)
+                });
+            });
+        }
+        Operation::For => {
+            let id = BenchmarkId::new(format!("for-take={take}"), parameters);
+            group.bench_function(id, |b| {
+                b.iter(|| {
+                    let mut sum = 0u64;
+                    for item in make(black_box(input)) {
+                        sum = sum.wrapping_add(item);
+                    }
+                    sum
+                });
+            });
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -219,11 +268,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    match parse_options(&args).and_then(|options| profile(&options)) {
-        Ok(checksum) => {
-            println!("checksum: {checksum}");
-            ExitCode::SUCCESS
-        }
+    match parse_options(&args).and_then(profile) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}\nRun with --help for usage.");
             ExitCode::from(2)

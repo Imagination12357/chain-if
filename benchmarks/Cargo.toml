@@ -1,0 +1,17 @@
+[package]
+name = "chain-if-profile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "profile"
+path = "profile.rs"
+
+[dependencies]
+chain-if = { path = ".." }
+criterion = { version = "0.8", default-features = false }
+
+[profile.samply]
+inherits = "release"
+debug = true

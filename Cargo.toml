@@ -13,7 +13,3 @@ keywords = ["iterator", "conditional", "chain", "lazy", "no-std"]
 categories = ["rust-patterns", "no-std"]
 
 [dependencies]
-
-[profile.samply]
-inherits = "release"
-debug = true
