@@ -1,5 +1,6 @@
 //! Sampling profiler workload for chain-if. Run with `--help` for inputs.
 use chain_if::ChainIfExt;
+use std::collections::HashSet;
 use std::hint::black_box;
 use std::process::ExitCode;
 
@@ -63,8 +64,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         take: None,
     };
     let mut needle = None;
+    let mut seen = HashSet::new();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
+        if !seen.insert(flag) {
+            return Err(format!("duplicate flag: {flag}"));
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
