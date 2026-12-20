@@ -32,9 +32,11 @@ assert_eq!(values, [0, 1, 2, 3, 4, 7, 8, 13, 14]);
 | `chain_if_else` | Appends one of two iterators based on the condition. |
 | `chain_if_else_lazy` | Lazily constructs and appends the selected iterator. |
 
+`chain_if` and `chain_if_else` call `into_iter()` on the selected input before returning.
+
 The `_lazy` variants defer factory execution until the appended iterator is first accessed, rather than when the method is called. This also applies to reverse iteration, which accesses the appended iterator first.
 
-See the [API documentation](https://docs.rs/chain-if) for details.
+See the [API documentation](https://docs.rs/chain-if) for details and the [changelog](CHANGELOG.md) for release changes.
 
 ## Installation
 
@@ -46,7 +48,7 @@ Or add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-chain-if = "0.1"
+chain-if = "0.2"
 ```
 
 Import the extension trait with `use chain_if::ChainIfExt;`.

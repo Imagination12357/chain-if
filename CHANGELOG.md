@@ -12,7 +12,7 @@ The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `Debug` output of `ChainIfTail` and `ChainIfLazyTail` has changed.
 - Eager tails use the selected iterator's `size_hint()` immediately. This can avoid reallocations when collecting into a `Vec`.
 - Eager tails require only the resulting iterator to implement `Clone` or `Debug` for the corresponding trait implementation.
-- Eager and lazy tails store fewer iterator slots. See the [benchmark report](benchmarks/tail-experiment.md) for measured sizes and timings.
+- Eager and lazy tails store fewer iterator slots. See the [benchmark report](https://github.com/Imagination12357/chain-if/blob/caef9be/benchmarks/tail-experiment.md) for measured sizes and timings.
 
 ## [0.1.0] - 2026-10-22
 
