@@ -7,8 +7,7 @@
 //! Import [`ChainIfExt`] to append iterators based on a condition.
 
 use core::fmt;
-use core::iter::{Chain, Flatten, FusedIterator, OnceWith};
-use core::option::IntoIter as OptionIntoIter;
+use core::iter::{Chain, Fuse, FusedIterator};
 
 /// The optional tail used by [`ChainIfExt::chain_if`] and
 /// [`ChainIfExt::chain_if_else`].
@@ -19,7 +18,7 @@ pub struct ChainIfTail<I>
 where
     I: IntoIterator,
 {
-    inner: Flatten<OptionIntoIter<I>>,
+    inner: Option<Fuse<I::IntoIter>>,
 }
 
 impl<I> ChainIfTail<I>
@@ -28,14 +27,14 @@ where
 {
     fn new(condition: bool, iter: I) -> Self {
         Self {
-            inner: condition.then_some(iter).into_iter().flatten(),
+            inner: condition.then(|| iter.into_iter().fuse()),
         }
     }
 }
 
 impl<I> Clone for ChainIfTail<I>
 where
-    I: IntoIterator + Clone,
+    I: IntoIterator,
     I::IntoIter: Clone,
 {
     fn clone(&self) -> Self {
@@ -47,7 +46,7 @@ where
 
 impl<I> fmt::Debug for ChainIfTail<I>
 where
-    I: IntoIterator + fmt::Debug,
+    I: IntoIterator,
     I::IntoIter: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,37 +63,42 @@ where
     type Item = I::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        self.inner.as_mut()?.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.inner
+            .as_ref()
+            .map_or((0, Some(0)), Iterator::size_hint)
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.inner.nth(n)
+        self.inner.as_mut()?.nth(n)
     }
 
     fn fold<B, F>(self, init: B, f: F) -> B
     where
         F: FnMut(B, Self::Item) -> B,
     {
-        self.inner.fold(init, f)
+        match self.inner {
+            Some(iter) => iter.fold(init, f),
+            None => init,
+        }
     }
 
     fn count(self) -> usize {
-        self.inner.count()
+        self.inner.map_or(0, Iterator::count)
     }
 
     fn last(self) -> Option<Self::Item> {
-        self.inner.last()
+        self.inner.and_then(Iterator::last)
     }
 
     fn find<P>(&mut self, predicate: P) -> Option<Self::Item>
     where
         P: FnMut(&Self::Item) -> bool,
     {
-        self.inner.find(predicate)
+        self.inner.as_mut()?.find(predicate)
     }
 }
 
@@ -104,21 +108,24 @@ where
     I::IntoIter: DoubleEndedIterator,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back()
+        self.inner.as_mut()?.next_back()
     }
 
     fn rfold<B, F>(self, init: B, f: F) -> B
     where
         F: FnMut(B, Self::Item) -> B,
     {
-        self.inner.rfold(init, f)
+        match self.inner {
+            Some(iter) => iter.rfold(init, f),
+            None => init,
+        }
     }
 
     fn rfind<P>(&mut self, predicate: P) -> Option<Self::Item>
     where
         P: FnMut(&Self::Item) -> bool,
     {
-        self.inner.rfind(predicate)
+        self.inner.as_mut()?.rfind(predicate)
     }
 }
 
@@ -135,7 +142,8 @@ where
     F: FnOnce() -> I,
     I: IntoIterator,
 {
-    inner: Flatten<Flatten<OptionIntoIter<OnceWith<F>>>>,
+    factory: Option<F>,
+    iter: Option<Fuse<I::IntoIter>>,
 }
 
 impl<F, I> ChainIfLazyTail<F, I>
@@ -145,12 +153,21 @@ where
 {
     fn new(condition: bool, factory: F) -> Self {
         Self {
-            inner: condition
-                .then_some(core::iter::once_with(factory))
-                .into_iter()
-                .flatten()
-                .flatten(),
+            factory: condition.then_some(factory),
+            iter: None,
         }
+    }
+
+    fn iterator(&mut self) -> Option<&mut Fuse<I::IntoIter>> {
+        if let Some(factory) = self.factory.take() {
+            self.iter = Some(factory().into_iter().fuse());
+        }
+        self.iter.as_mut()
+    }
+
+    fn into_tail(self) -> Option<Fuse<I::IntoIter>> {
+        self.iter
+            .or_else(|| self.factory.map(|factory| factory().into_iter().fuse()))
     }
 }
 
@@ -162,7 +179,8 @@ where
 {
     fn clone(&self) -> Self {
         Self {
-            inner: self.inner.clone(),
+            factory: self.factory.clone(),
+            iter: self.iter.clone(),
         }
     }
 }
@@ -175,7 +193,8 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChainIfLazyTail")
-            .field("inner", &self.inner)
+            .field("pending", &self.factory.is_some())
+            .field("iter", &self.iter)
             .finish()
     }
 }
@@ -188,37 +207,44 @@ where
     type Item = I::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        self.iterator()?.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        if self.factory.is_some() {
+            (0, None)
+        } else {
+            self.iter.as_ref().map_or((0, Some(0)), Iterator::size_hint)
+        }
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.inner.nth(n)
+        self.iterator()?.nth(n)
     }
 
     fn fold<B, Func>(self, init: B, f: Func) -> B
     where
         Func: FnMut(B, Self::Item) -> B,
     {
-        self.inner.fold(init, f)
+        match self.into_tail() {
+            Some(iter) => iter.fold(init, f),
+            None => init,
+        }
     }
 
     fn count(self) -> usize {
-        self.inner.count()
+        self.into_tail().map_or(0, Iterator::count)
     }
 
     fn last(self) -> Option<Self::Item> {
-        self.inner.last()
+        self.into_tail().and_then(Iterator::last)
     }
 
     fn find<P>(&mut self, predicate: P) -> Option<Self::Item>
     where
         P: FnMut(&Self::Item) -> bool,
     {
-        self.inner.find(predicate)
+        self.iterator()?.find(predicate)
     }
 }
 
@@ -229,21 +255,24 @@ where
     I::IntoIter: DoubleEndedIterator,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back()
+        self.iterator()?.next_back()
     }
 
     fn rfold<B, Func>(self, init: B, f: Func) -> B
     where
         Func: FnMut(B, Self::Item) -> B,
     {
-        self.inner.rfold(init, f)
+        match self.into_tail() {
+            Some(iter) => iter.rfold(init, f),
+            None => init,
+        }
     }
 
     fn rfind<P>(&mut self, predicate: P) -> Option<Self::Item>
     where
         P: FnMut(&Self::Item) -> bool,
     {
-        self.inner.rfind(predicate)
+        self.iterator()?.rfind(predicate)
     }
 }
 
@@ -274,8 +303,8 @@ pub trait ChainIfExt: Iterator + Sized {
     /// Appends `iter` only when `condition` is `true`.
     ///
     /// The argument is evaluated by the caller before this method is called,
-    /// even when `condition` is `false`. Use [`Self::chain_if_lazy`] to defer
-    /// constructing the iterator.
+    /// even when `condition` is `false`. If true, this method calls
+    /// `into_iter()` immediately. Use [`Self::chain_if_lazy`] to defer it.
     fn chain_if<I>(self, condition: bool, iter: I) -> Chain<Self, ChainIfTail<I>>
     where
         I: IntoIterator<Item = Self::Item>,
@@ -300,8 +329,9 @@ pub trait ChainIfExt: Iterator + Sized {
 
     /// Appends `if_true` or `if_false` depending on `condition`.
     ///
-    /// Both arguments are evaluated before this method is called, but only
-    /// the selected iterator is consumed. The two iterator types may differ.
+    /// Both arguments are evaluated before this method is called. This method
+    /// calls `into_iter()` only on the selected argument, immediately.
+    /// The two iterator types may differ.
     fn chain_if_else<A, B>(
         self,
         condition: bool,
@@ -319,7 +349,8 @@ pub trait ChainIfExt: Iterator + Sized {
     /// Appends the iterator produced by the selected factory.
     ///
     /// Only the selected factory can run, and only on first access to its
-    /// tail. The two factories may return different iterator types.
+    /// tail. The unselected factory and its captures are dropped during this
+    /// method call. The two factories may return different iterator types.
     /// As with [`Self::chain_if_lazy`], reverse iteration accesses the tail
     /// before the base iterator.
     fn chain_if_else_lazy<FA, FB, A, B>(
@@ -362,6 +393,37 @@ mod tests {
     }
 
     #[test]
+    fn eager_opens_only_the_selected_tail_at_construction() {
+        struct Tracked<'a>(&'a Cell<u32>);
+
+        impl IntoIterator for Tracked<'_> {
+            type Item = i32;
+            type IntoIter = core::ops::Range<i32>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.set(self.0.get() + 1);
+                3..5
+            }
+        }
+
+        let calls = Cell::new(0);
+        let enabled = (0..3).chain_if(true, Tracked(&calls));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(enabled.size_hint(), (5, Some(5)));
+        assert_eq!(enabled.clone().count(), 5);
+
+        let disabled = (0..3).chain_if(false, Tracked(&calls));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(disabled.size_hint(), (3, Some(3)));
+
+        let unselected = Cell::new(0);
+        let either = (0..3).chain_if_else(false, Tracked(&unselected), Tracked(&calls));
+        assert_eq!(unselected.get(), 0);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(either.size_hint(), (5, Some(5)));
+    }
+
+    #[test]
     fn lazy_defers_until_tail() {
         let calls = Cell::new(0);
         let mut it = (0..3).chain_if_lazy(true, || {
@@ -376,6 +438,20 @@ mod tests {
         assert_eq!(it.next(), Some(3));
         assert_eq!(calls.get(), 1);
         assert_eq!(it.collect::<std::vec::Vec<_>>(), [4, 5]);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn lazy_size_hint_does_not_start_the_factory() {
+        let calls = Cell::new(0);
+        let mut iter = (0..3).chain_if_lazy(true, || {
+            calls.set(calls.get() + 1);
+            3..5
+        });
+        assert_eq!(iter.size_hint(), (3, None));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(iter.next_back(), Some(4));
+        assert_eq!(iter.size_hint(), (4, Some(4)));
         assert_eq!(calls.get(), 1);
     }
 
